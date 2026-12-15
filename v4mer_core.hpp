@@ -13,14 +13,15 @@
  * Supports FASTA/FASTQ formats (plain or gzip-compressed).
  *
  * Memory-optimized version with:
- * - Compact 8-bit counts (with an overflow table for high-count k-mers)
- * - Growable Robin Hood hash table with an 85% maximum load
+ * - Two or four compact count channels with 64-bit overflow
+ * - Growable Robin Hood hash table with a configurable load threshold
  * - Lexicographic V4 canonicalization with transform-specific counts
  * - Buffered input and output
  *
  * Compile: g++ -std=c++17 -O3 -march=native -flto -o v4mer v4mer.cpp -lz
  */
 
+#include <array>
 #include <iostream>
 #include <string>
 #include <cstdint>
@@ -85,71 +86,53 @@ enum Transform : uint8_t {
  * @brief Memory-optimized hash table with Robin Hood hashing
  * @tparam WORDS Number of 64-bit words needed for k-mer storage
  *
- * Optimizations:
- * - Four 8-bit inline counts with a 64-bit overflow table for counts > 254
- * - Robin Hood hashing with automatic growth at 85% load
- * - Zero-filled anonymous mappings avoid an O(capacity) initialization pass
- *
- * Naturally aligned entry sizes:
- *   WORDS=1: 16 bytes (k ≤ 32)
- *   WORDS=2: 24 bytes (k ≤ 64)
- *   WORDS=3: 32 bytes (k ≤ 96)
- *   WORDS=4: 40 bytes (k ≤ 127)
+ * Full mode stores one channel per transform. Canonical mode projects onto
+ * the two cosets of {I, RC} and saves two bytes on every hash slot.
  */
-template<size_t WORDS>
+template<size_t WORDS, bool FULL = true>
 class CompactHashTable {
 public:
     static constexpr uint8_t OVERFLOW_MARKER = 255;
     static constexpr size_t MAX_LOAD_PERCENT = 85;
+    static constexpr size_t CHANNELS = FULL ? 4 : 2;
+    using Key = std::array<uint64_t, WORDS>;
+    using Counts = std::array<uint64_t, CHANNELS>;
 
-    // Keep 64-bit keys naturally aligned. Packing this structure to 1-byte
-    // alignment saves four bytes for WORDS=1 but makes key accesses undefined
-    // behavior (and faults on strict-alignment architectures).
-    struct __attribute__((packed)) Entry {
-        uint64_t kmer[WORDS];      // Klein canonical k-mer
-        uint8_t count_I;           // Count for Identity transform (max 254, 255 = overflow)
-        uint8_t count_R;           // Count for Reverse transform
-        uint8_t count_C;           // Count for Complement transform
-        uint8_t count_RC;          // Count for Reverse-Complement transform
+    // Transform numbers are the two bits (complement, reverse). Their
+    // parity identifies {I, RC} versus {R, C}. The rolling window resolves
+    // R-fixed ties to I/RC so a collapsed pair always goes into channel 0.
+    static constexpr size_t channel(Transform t) {
+        if constexpr (FULL) return t;
+        return (t ^ (t >> 1)) & 1U;
+    }
 
+    struct Entry {
+        // A slot can start at any byte. Only load 64-bit words into aligned
+        // locals, never dereference a pointer into an unaligned packed key.
+        unsigned char bytes[sizeof(Key)];
+        std::array<uint8_t, CHANNELS> counts;
+
+        Key key() const {
+            Key value;
+            std::memcpy(value.data(), bytes, sizeof(value));
+            return value;
+        }
+        void set_key(const uint64_t* value) {
+            std::memcpy(bytes, value, sizeof(bytes));
+            counts.fill(0);
+        }
         bool is_empty() const {
-            return (count_I | count_R | count_C | count_RC) == 0;
-        }
-        void mark_empty() {
-            count_I = count_R = count_C = count_RC = 0;
-        }
-    };
-
-    // Overflow entry stores full 64-bit counts for channels exceeding 254
-    struct OverflowKey {
-        uint64_t kmer[WORDS];
-
-        bool operator==(const OverflowKey& other) const {
-            for (size_t i = 0; i < WORDS; ++i) {
-                if (kmer[i] != other.kmer[i]) return false;
-            }
-            return true;
+            uint8_t occupied = 0;
+            for (uint8_t count : counts) occupied |= count;
+            return occupied == 0;
         }
     };
+    static_assert(sizeof(Entry) == WORDS * 8 + CHANNELS);
 
-    struct OverflowKeyHash {
-        size_t operator()(const OverflowKey& key) const {
-            size_t hash = key.kmer[0];
-            for (size_t i = 1; i < WORDS; ++i) {
-                hash ^= key.kmer[i];
-            }
-            hash ^= hash >> 33;
-            hash *= 0xff51afd7ed558ccdULL;
-            hash ^= hash >> 33;
-            return hash;
+    struct KeyHash {
+        size_t operator()(const Key& key) const {
+            return compute_hash(key.data());
         }
-    };
-
-    struct OverflowCounts {
-        uint64_t count_I = 0;
-        uint64_t count_R = 0;
-        uint64_t count_C = 0;
-        uint64_t count_RC = 0;
     };
 
 private:
@@ -160,8 +143,8 @@ private:
     size_t entry_count_;
     bool use_mmap_;
 
-    // Overflow table for k-mers with counts > 254
-    std::unordered_map<OverflowKey, OverflowCounts, OverflowKeyHash> overflow_table_;
+    // Stores only the excess over 255, indexed by the full orbit key.
+    std::unordered_map<Key, Counts, KeyHash> overflow_table_;
 
 public:
     explicit CompactHashTable(size_t expected_entries, size_t capacity_hint = 0,
@@ -252,12 +235,20 @@ public:
     /**
      * @brief Compute probe distance for Robin Hood hashing
      */
-    inline size_t probe_distance(size_t slot, size_t hash) const {
-        return slot >= hash ? slot - hash : capacity_ - hash + slot;
+    inline size_t probe_distance(size_t slot, size_t home) const {
+        return slot >= home ? slot - home : capacity_ - home + slot;
     }
 
     inline size_t bucket_index(size_t hash) const {
+        // Sharding consumes the high hash bits. Scale the low half to
+        // the shard's bucket range without division on ordinary tables.
+        if (capacity_ <= UINT32_MAX)
+            return (static_cast<uint64_t>(static_cast<uint32_t>(hash)) * capacity_) >> 32;
         return hash % capacity_;
+    }
+
+    void prefetch(size_t hash) const {
+        __builtin_prefetch(&entries_[bucket_index(hash)], 1, 2);
     }
 
     inline size_t next_slot(size_t slot) const {
@@ -311,14 +302,9 @@ private:
         // Entry to potentially insert (only populated if we need to insert new)
         Entry to_insert;
         bool inserting_new = false;
-        __builtin_prefetch(&entries_[pos], 1, 3);
 
         while (true) {
             Entry& slot = entries_[pos];
-
-            if (dist < 8) {
-                __builtin_prefetch(&entries_[next_slot(next_slot(pos))], 1, 2);
-            }
 
             if (slot.is_empty()) {
                 if (inserting_new) {
@@ -326,8 +312,7 @@ private:
                     slot = to_insert;
                 } else {
                     // Insert new k-mer
-                    copy_kmer(slot.kmer, kmer_data);
-                    slot.count_I = slot.count_R = slot.count_C = slot.count_RC = 0;
+                    slot.set_key(kmer_data);
                     if constexpr (BULK) {
                         add_compact_count(slot, transform, amount);
                     } else {
@@ -339,7 +324,7 @@ private:
                 return;
             }
 
-            if (!inserting_new && kmers_equal(slot.kmer, kmer_data)) {
+            if (!inserting_new && kmers_equal(slot.key().data(), kmer_data)) {
                 if constexpr (BULK) {
                     add_compact_count(slot, transform, amount);
                 } else {
@@ -348,16 +333,15 @@ private:
                 return;
             }
 
-            // Robin Hood: check if we should swap
-            size_t slot_hash = compute_hash(slot.kmer);
-            size_t slot_dist = probe_distance(pos, slot_hash);
+            // At the home slot no incumbent can have a shorter probe.
+            const size_t slot_dist = dist == 0 ? 0 :
+                probe_distance(pos, bucket_index(compute_hash(slot.key().data())));
 
             if (slot_dist < dist) {
                 // Current entry has traveled less than us - swap (Robin Hood)
                 if (!inserting_new) {
                     // First time swapping - create entry for the new k-mer
-                    copy_kmer(to_insert.kmer, kmer_data);
-                    to_insert.count_I = to_insert.count_R = to_insert.count_C = to_insert.count_RC = 0;
+                    to_insert.set_key(kmer_data);
                     if constexpr (BULK) {
                         add_compact_count(to_insert, transform, amount);
                     } else {
@@ -418,7 +402,7 @@ private:
     }
 
     void insert_existing(Entry entry) {
-        size_t hash = compute_hash(entry.kmer);
+        size_t hash = compute_hash(entry.key().data());
         size_t pos = bucket_index(hash);
         size_t dist = 0;
 
@@ -429,8 +413,8 @@ private:
                 return;
             }
 
-            size_t slot_hash = compute_hash(slot.kmer);
-            size_t slot_dist = probe_distance(pos, slot_hash);
+            size_t slot_hash = compute_hash(slot.key().data());
+            size_t slot_dist = probe_distance(pos, bucket_index(slot_hash));
             if (slot_dist < dist) {
                 std::swap(slot, entry);
                 dist = slot_dist;
@@ -463,113 +447,46 @@ private:
         release_entries(old_entries, old_capacity, old_use_mmap);
     }
 
-    inline void copy_kmer(uint64_t* dst, const uint64_t* src) {
-        if constexpr (WORDS == 1) {
-            dst[0] = src[0];
-        } else if constexpr (WORDS == 2) {
-            dst[0] = src[0];
-            dst[1] = src[1];
+    void increment_compact_count(Entry& entry, Transform t) {
+        auto& n = entry.counts[channel(t)];
+        if (n < OVERFLOW_MARKER) ++n;
+        else add_overflow(entry, t, 1);
+    }
+
+    void add_compact_count(Entry& entry, Transform t, uint64_t amount) {
+        auto& n = entry.counts[channel(t)];
+        const uint64_t room = OVERFLOW_MARKER - n;
+        if (amount <= room) {
+            n = static_cast<uint8_t>(n + amount);
         } else {
-            for (size_t i = 0; i < WORDS; ++i) {
-                dst[i] = src[i];
-            }
+            n = OVERFLOW_MARKER;
+            add_overflow(entry, t, amount - room);
         }
     }
 
-    inline void increment_compact_count(Entry& entry, Transform transform) {
-        uint8_t* count_ptr = nullptr;
-        switch (transform) {
-            case TRANSFORM_I:  count_ptr = &entry.count_I;  break;
-            case TRANSFORM_R:  count_ptr = &entry.count_R;  break;
-            case TRANSFORM_C:  count_ptr = &entry.count_C;  break;
-            case TRANSFORM_RC: count_ptr = &entry.count_RC; break;
-        }
-
-        if (*count_ptr < OVERFLOW_MARKER) {
-            ++(*count_ptr);
-        } else {
-            add_overflow(entry.kmer, transform, 1);
-        }
-    }
-
-    inline void add_compact_count(Entry& entry, Transform transform,
-                                  uint64_t amount) {
-        uint8_t* count_ptr = nullptr;
-        switch (transform) {
-            case TRANSFORM_I:  count_ptr = &entry.count_I;  break;
-            case TRANSFORM_R:  count_ptr = &entry.count_R;  break;
-            case TRANSFORM_C:  count_ptr = &entry.count_C;  break;
-            case TRANSFORM_RC: count_ptr = &entry.count_RC; break;
-        }
-
-        if (*count_ptr < OVERFLOW_MARKER) {
-            const uint64_t room = OVERFLOW_MARKER - *count_ptr;
-            if (amount <= room) {
-                *count_ptr = static_cast<uint8_t>(*count_ptr + amount);
-                return;
-            }
-            *count_ptr = OVERFLOW_MARKER;
-            amount -= room;
-        }
-        add_overflow(entry.kmer, transform, amount);
-    }
-
-    void add_overflow(const uint64_t* kmer_data, Transform transform,
-                      uint64_t amount) {
-        OverflowKey key;
-        copy_kmer(key.kmer, kmer_data);
-
-        auto& counts = overflow_table_[key];
-        uint64_t* target = nullptr;
-        switch (transform) {
-            case TRANSFORM_I:  target = &counts.count_I;  break;
-            case TRANSFORM_R:  target = &counts.count_R;  break;
-            case TRANSFORM_C:  target = &counts.count_C;  break;
-            case TRANSFORM_RC: target = &counts.count_RC; break;
-        }
-        if (amount > std::numeric_limits<uint64_t>::max() - *target) {
+    void add_overflow(const Entry& entry, Transform t, uint64_t amount) {
+        auto& excess = overflow_table_[entry.key()][channel(t)];
+        if (amount > std::numeric_limits<uint64_t>::max() - OVERFLOW_MARKER - excess) {
             throw std::overflow_error("K-mer count exceeds uint64_t");
         }
-        *target += amount;
+        excess += amount;
     }
 
 public:
-    /**
-     * @brief Get the full count for a transform, handling overflow
-     */
-    uint64_t get_count(const Entry& entry, Transform transform) const {
-        uint8_t compact;
-        switch (transform) {
-            case TRANSFORM_I:  compact = entry.count_I;  break;
-            case TRANSFORM_R:  compact = entry.count_R;  break;
-            case TRANSFORM_C:  compact = entry.count_C;  break;
-            case TRANSFORM_RC: compact = entry.count_RC; break;
-            default: return 0;
+    Counts counts(const Entry& entry) const {
+        Counts result{};
+        bool saturated = false;
+        for (size_t i = 0; i < CHANNELS; ++i) {
+            result[i] = entry.counts[i];
+            saturated |= result[i] == OVERFLOW_MARKER;
         }
-
-        if (compact < OVERFLOW_MARKER) {
-            return compact;
+        if (saturated) {
+            const auto found = overflow_table_.find(entry.key());
+            if (found != overflow_table_.end()) {
+                for (size_t i = 0; i < CHANNELS; ++i) result[i] += found->second[i];
+            }
         }
-
-        // Look up in overflow table (count >= 255)
-        OverflowKey key;
-        for (size_t i = 0; i < WORDS; ++i) {
-            key.kmer[i] = entry.kmer[i];
-        }
-
-        auto it = overflow_table_.find(key);
-        if (it == overflow_table_.end()) {
-            return OVERFLOW_MARKER;  // Shouldn't happen, but safe fallback
-        }
-
-        // Return 255 (marker) + overflow count
-        switch (transform) {
-            case TRANSFORM_I:  return OVERFLOW_MARKER + it->second.count_I;
-            case TRANSFORM_R:  return OVERFLOW_MARKER + it->second.count_R;
-            case TRANSFORM_C:  return OVERFLOW_MARKER + it->second.count_C;
-            case TRANSFORM_RC: return OVERFLOW_MARKER + it->second.count_RC;
-            default: return 0;
-        }
+        return result;
     }
 
     size_t size() const { return entry_count_; }
@@ -661,22 +578,16 @@ private:
     CompactKmer<WORDS> forward_;
     CompactKmer<WORDS> reverse_complement_;
     size_t bases_in_window_;
-    uint64_t high_word_mask_;
+    unsigned high_offset_;
     uint64_t complement_mask_[WORDS];  // Mask for XOR complement
 
 public:
     explicit CompactRollingWindow(size_t k) : k_(k), bases_in_window_(0) {
-        size_t used_bits = (2 * k) % 64;
-        high_word_mask_ = (used_bits == 0) ? ~0ULL : ((1ULL << used_bits) - 1);
-
-        // Initialize complement mask: all 1s in the 2*k bits used for k-mer storage
-        // XOR with this mask computes DNA complement: A(00)↔T(11), C(01)↔G(10)
-        size_t total_bits = 2 * k;
-        for (size_t w = 0; w < WORDS; ++w) {
-            size_t bits_in_word = (total_bits >= 64) ? 64 : total_bits;
-            complement_mask_[w] = (bits_in_word == 64) ? ~0ULL : ((1ULL << bits_in_word) - 1);
-            total_bits = (total_bits > 64) ? total_bits - 64 : 0;
-        }
+        if (k == 0 || (k - 1) / 32 + 1 != WORDS)
+            throw std::invalid_argument("Window width does not match k");
+        high_offset_ = static_cast<unsigned>(2 * ((k - 1) % 32));
+        std::fill_n(complement_mask_, WORDS, ~uint64_t{0});
+        complement_mask_[WORDS - 1] >>= 62 - high_offset_;
     }
 
     void reset() {
@@ -686,172 +597,48 @@ public:
     }
 
     bool add_base(uint8_t base) {
-        uint8_t complement = 3 - base;
-
-        if (bases_in_window_ < k_) {
-            size_t fwd_bit = 2 * bases_in_window_;
-            size_t fwd_word = fwd_bit >> 6;
-            size_t fwd_offset = fwd_bit & 63;
-            forward_.data()[fwd_word] |= static_cast<uint64_t>(base) << fwd_offset;
-
-            size_t rc_bit = 2 * (k_ - 1 - bases_in_window_);
-            size_t rc_word = rc_bit >> 6;
-            size_t rc_offset = rc_bit & 63;
-            reverse_complement_.data()[rc_word] |= static_cast<uint64_t>(complement) << rc_offset;
-
-            ++bases_in_window_;
-            return bases_in_window_ == k_;
-        }
-
-        uint64_t* fwd = forward_.data();
-        uint64_t* rc = reverse_complement_.data();
-
-        // Forward: shift right by 2
-        if constexpr (WORDS == 1) {
-            fwd[0] >>= 2;
-        } else {
-            for (size_t i = 0; i < WORDS; ++i) {
-                fwd[i] >>= 2;
-                if (i + 1 < WORDS) fwd[i] |= (fwd[i + 1] & 3) << 62;
-            }
-        }
-
-        size_t high_bit = 2 * (k_ - 1);
-        size_t high_word = high_bit >> 6;
-        size_t high_offset = high_bit & 63;
-        fwd[high_word] = (fwd[high_word] & ~(3ULL << high_offset)) | (static_cast<uint64_t>(base) << high_offset);
-        fwd[WORDS - 1] &= high_word_mask_;
-
-        // Reverse complement: shift left by 2
-        if constexpr (WORDS == 1) {
-            rc[0] <<= 2;
-            rc[0] = (rc[0] & ~3ULL) | complement;
-        } else {
-            for (size_t i = WORDS; i > 0; --i) {
-                size_t idx = i - 1;
-                rc[idx] <<= 2;
-                if (idx > 0) rc[idx] |= (rc[idx - 1] >> 62) & 3;
-            }
-            rc[0] = (rc[0] & ~3ULL) | complement;
-        }
-        rc[WORDS - 1] &= high_word_mask_;
-
-        return true;
+        // The same shifts fill a new window and advance an existing one.
+        // The highest pair is always free after shifting the forward key.
+        auto* f = forward_.data();
+        auto* rc = reverse_complement_.data();
+        for (size_t i = 0; i + 1 < WORDS; ++i)
+            f[i] = (f[i] >> 2) | (f[i + 1] << 62);
+        f[WORDS - 1] = (f[WORDS - 1] >> 2) | (uint64_t{base} << high_offset_);
+        for (size_t i = WORDS - 1; i > 0; --i)
+            rc[i] = (rc[i] << 2) | (rc[i - 1] >> 62);
+        rc[0] = (rc[0] << 2) | (3U - base);
+        rc[WORDS - 1] &= complement_mask_[WORDS - 1];
+        if (bases_in_window_ < k_) ++bases_in_window_;
+        return bases_in_window_ == k_;
     }
 
-    /**
-     * @brief Compute DNA complement using XOR
-     *
-     * DNA complement swaps bases: A(00) ↔ T(11), C(01) ↔ G(10)
-     * This is equivalent to XOR with 0b11 for each 2-bit base,
-     * i.e., XOR with a mask of all 1s in the used bit positions.
-     *
-     * Time complexity: O(WORDS) - very fast!
-     */
-    CompactKmer<WORDS> compute_complement(const CompactKmer<WORDS>& kmer) const {
-        CompactKmer<WORDS> result;
-        if constexpr (WORDS == 1) {
-            result.data()[0] = kmer.data()[0] ^ complement_mask_[0];
-        } else if constexpr (WORDS == 2) {
-            result.data()[0] = kmer.data()[0] ^ complement_mask_[0];
-            result.data()[1] = kmer.data()[1] ^ complement_mask_[1];
-        } else {
-            for (size_t i = 0; i < WORDS; ++i) {
-                result.data()[i] = kmer.data()[i] ^ complement_mask_[i];
-            }
-        }
-        return result;
-    }
-
-    /**
-     * @brief Compare two k-mers lexicographically
-     * @return negative if a < b, 0 if equal, positive if a > b
-     */
-    inline int compare_kmers(const uint64_t* a, const uint64_t* b) const {
-        for (size_t i = 0; i < WORDS; ++i) {
-            const uint64_t differing_bits = a[i] ^ b[i];
-            if (differing_bits != 0) {
-                const unsigned bit =
-                    static_cast<unsigned>(__builtin_ctzll(differing_bits)) & ~1U;
-                const uint8_t lhs = static_cast<uint8_t>((a[i] >> bit) & 3);
-                const uint8_t rhs = static_cast<uint8_t>((b[i] >> bit) & 3);
-                return lhs < rhs ? -1 : 1;
-            }
-        }
-        return 0;
-    }
-
-    /**
-     * @brief Get canonical form and transform using Klein four-group V₄ (zero-copy optimized)
-     *
-     * Uses the Klein four-group V₄ = {I, R, C, RC} to find the canonical form.
-     * Optimized to minimize copies: computes C and R lazily, only copies the winner.
-     *
-     * @return CanonicalResult with canonical k-mer and applied transform
-     */
     CanonicalResult<WORDS> get_canonical() const {
+        // Complement reverses alphabet order. Normalize each orientation
+        // using the high bit of its first base, then compare just once.
+        const auto* f = forward_.data();
+        const auto* rc = reverse_complement_.data();
+        const uint64_t flip_f = 0ULL - ((f[0] >> 1) & 1);
+        const uint64_t flip_rc = 0ULL - ((rc[0] >> 1) & 1);
+        // Tie precedence I, RC, C, R. For R-fixed words, the two distinct
+        // observed strings therefore use I and RC. For RC-fixed, I and C.
+        bool take_rc = flip_f && !flip_rc;
+        for (size_t i = 0; i < WORDS; ++i) {
+            const uint64_t a = f[i] ^ (flip_f & complement_mask_[i]);
+            const uint64_t b = rc[i] ^ (flip_rc & complement_mask_[i]);
+            if (a != b) {
+                const unsigned bit = static_cast<unsigned>(__builtin_ctzll(a ^ b)) & ~1U;
+                take_rc = ((b >> bit) & 3) < ((a >> bit) & 3);
+                break;
+            }
+        }
         CanonicalResult<WORDS> result;
-
-        // Complement reverses the A<C<G<T alphabet. Therefore F versus C(F)
-        // is decided by the first base alone, as is RC(F) versus R(F). This
-        // leaves one full lexicographic comparison instead of three.
-        CompactKmer<WORDS> complement_of_F;
-        const uint64_t* left;
-        Transform left_transform;
-        if ((forward_.data()[0] & 3) < 2) {
-            left = forward_.data();
-            left_transform = TRANSFORM_I;
-        } else {
-            complement_of_F = compute_complement(forward_);
-            left = complement_of_F.data();
-            left_transform = TRANSFORM_C;
+        const uint64_t* best = take_rc ? rc : f;
+        const uint64_t flip = take_rc ? flip_rc : flip_f;
+        for (size_t i = 0; i < WORDS; ++i) {
+            result.kmer.data()[i] = best[i] ^ (flip & complement_mask_[i]);
         }
-
-        CompactKmer<WORDS> reverse_of_F;
-        const uint64_t* right;
-        Transform right_transform;
-        if ((reverse_complement_.data()[0] & 3) < 2) {
-            right = reverse_complement_.data();
-            right_transform = TRANSFORM_RC;
-        } else {
-            reverse_of_F = compute_complement(reverse_complement_);
-            right = reverse_of_F.data();
-            right_transform = TRANSFORM_R;
-        }
-
-        const auto precedence = [](Transform transform) -> unsigned {
-            switch (transform) {
-                case TRANSFORM_I:  return 0;
-                case TRANSFORM_RC: return 1;
-                case TRANSFORM_C:  return 2;
-                case TRANSFORM_R:  return 3;
-            }
-            return 4;
-        };
-
-        const int comparison = compare_kmers(right, left);
-        if (comparison < 0 ||
-            (comparison == 0 && precedence(right_transform) <
-                                    precedence(left_transform))) {
-            result.transform = right_transform;
-        } else {
-            result.transform = left_transform;
-        }
-        const uint64_t* best =
-            (result.transform == right_transform) ? right : left;
-
-        // Copy only the winner
-        if constexpr (WORDS == 1) {
-            result.kmer.data()[0] = best[0];
-        } else if constexpr (WORDS == 2) {
-            result.kmer.data()[0] = best[0];
-            result.kmer.data()[1] = best[1];
-        } else {
-            for (size_t i = 0; i < WORDS; ++i) {
-                result.kmer.data()[i] = best[i];
-            }
-        }
-
+        result.transform = static_cast<Transform>(
+            (take_rc ? TRANSFORM_RC : TRANSFORM_I) ^ (flip & TRANSFORM_C));
         return result;
     }
 };
@@ -1219,15 +1006,49 @@ public:
     }
 };
 
-bool reverse_is_canonical_pair_member(const uint64_t* kmer_data, size_t k) {
-    for (size_t i = 0; i < k; ++i) {
-        const uint8_t reverse_base = encoded_base(kmer_data, k - 1 - i);
-        const uint8_t complement_base = encoded_base(kmer_data, i) ^ 3;
-        if (reverse_base != complement_base) {
-            return reverse_base < complement_base;
+// Output keys are left-aligned, so their leading bytes already sort in
+// DNA alphabet order. Partition large shards in place by up to eight bases,
+// then compare whole keys inside each bucket (including long shared prefixes).
+template<class Row>
+void sort_output_records(std::vector<Row>& records) {
+    const auto by_key = [](const Row& a, const Row& b) {
+        if (a.kmer[0] != b.kmer[0]) return a.kmer[0] < b.kmer[0];
+        return a.kmer < b.kmer;
+    };
+    const auto partition = [&](auto&& self, size_t lo, size_t hi, unsigned pass) -> void {
+        if (hi - lo <= 1024 || pass == 2) {
+            std::sort(records.begin() + lo, records.begin() + hi, by_key);
+            return;
         }
-    }
-    return true;
+        const auto bucket = [pass](const Row& row) {
+            return static_cast<uint8_t>(row.kmer[0] >> (56 - 8 * pass));
+        };
+        std::array<size_t, 257> start{};
+        for (size_t i = lo; i < hi; ++i) ++start[bucket(records[i]) + 1];
+        start[0] = lo;
+        for (size_t b = 0; b < 256; ++b) start[b + 1] += start[b];
+        auto next = start;
+        for (size_t b = 0; b < 256; ++b) {
+            while (next[b] < start[b + 1]) {
+                auto& current = records[next[b]];
+                const size_t dest = bucket(current);
+                if (dest == b) ++next[b];
+                else std::swap(current, records[next[dest]++]);
+            }
+            // All earlier buckets are full and cannot be touched again.
+            if (start[b + 1] - start[b] > 1)
+                self(self, start[b], start[b + 1], pass + 1);
+        }
+    };
+    partition(partition, 0, records.size(), 0);
+}
+
+// Burnside: I fixes 4^k words and C fixes none. R and RC together
+// fix 2^(k+1) words, for either parity of k. Saturate before any wide shift.
+constexpr size_t orbit_count(size_t k) {
+    constexpr size_t bits = std::numeric_limits<size_t>::digits;
+    if (k > bits / 2) return std::numeric_limits<size_t>::max();
+    return (size_t{1} << (2 * k - 2)) + (size_t{1} << (k - 1));
 }
 
 /**
@@ -1236,7 +1057,7 @@ bool reverse_is_canonical_pair_member(const uint64_t* kmer_data, size_t k) {
  * Uses format-aware heuristics to avoid over-allocation:
  * - FASTQ sequence is at most about half of a valid file (quality has equal length)
  * - Gzip typically compresses genomic data 3-5x
- * - Caps estimate at 4^k (maximum possible unique k-mers)
+ * - Caps the estimate at the exact number of V4 orbits
  */
 size_t estimate_unique_kmers(size_t file_size, size_t k, FileFormat format, CompressionType compression) {
     size_t seq_bytes = file_size;
@@ -1257,10 +1078,7 @@ size_t estimate_unique_kmers(size_t file_size, size_t k, FileFormat format, Comp
         seq_bytes = (seq_bytes / 10) * 3;
     }
 
-    const size_t max_possible =
-        k <= 31 ? (static_cast<size_t>(1) << (2 * k))
-                : std::numeric_limits<size_t>::max();
-    return std::min(seq_bytes, max_possible);
+    return std::min(seq_bytes, orbit_count(k));
 }
 
 #ifndef V4MER_CORE_ONLY
@@ -1317,21 +1135,10 @@ int run_counting(const std::string& input_file, size_t k, const std::string& out
     size_t output_lines = 0;
 
     for (const auto& entry : table) {
-        CompactKmer<WORDS> canonical;
-        for (size_t i = 0; i < WORDS; ++i) {
-            canonical.data()[i] = entry.kmer[i];
-        }
-
-        // Get full counts (handles overflow automatically)
-        uint64_t count_I = table.get_count(entry, TRANSFORM_I);
-        uint64_t count_R = table.get_count(entry, TRANSFORM_R);
-        uint64_t count_C = table.get_count(entry, TRANSFORM_C);
-        uint64_t count_RC = table.get_count(entry, TRANSFORM_RC);
-
-        // Jellyfish pair 1: {I, RC} - forward and reverse-complement
-        // Jellyfish pair 2: {R, C}  - reverse and complement
-        uint64_t count_pair1 = count_I + count_RC;
-        uint64_t count_pair2 = count_R + count_C;
+        const auto canonical = entry.key();
+        const auto counts = table.counts(entry);
+        const uint64_t count_pair1 = counts[TRANSFORM_I] + counts[TRANSFORM_RC];
+        const uint64_t count_pair2 = counts[TRANSFORM_R] + counts[TRANSFORM_C];
 
         if (count_pair1 > 0) {
             // The V4 representative is the minimum of all four transforms, so
@@ -1342,11 +1149,7 @@ int run_counting(const std::string& input_file, size_t k, const std::string& out
         }
 
         if (count_pair2 > 0) {
-            const OutputTransform pair_transform =
-                reverse_is_canonical_pair_member(canonical.data(), k)
-                    ? OutputTransform::REVERSE
-                    : OutputTransform::COMPLEMENT;
-            output.write(canonical.data(), k, pair_transform, count_pair2);
+            output.write(canonical.data(), k, OutputTransform::REVERSE, count_pair2);
             ++output_lines;
         }
     }

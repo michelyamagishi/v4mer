@@ -13,6 +13,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <deque>
 #include <exception>
@@ -22,10 +23,14 @@
 #include <memory>
 #include <mutex>
 #include <sys/types.h>
+#include <string_view>
 #include <thread>
+#include <type_traits>
 #include <unistd.h>
 
 namespace parallel_v4mer {
+
+enum class Mode { Canonical, MathTable, Spectrum };
 
 struct InputJob {
     std::string bytes;
@@ -37,7 +42,7 @@ struct InputJob {
 #define V4MER_SHARD_COUNT 64
 #endif
 #ifndef V4MER_UPDATE_BATCH_SIZE
-#define V4MER_UPDATE_BATCH_SIZE 512
+#define V4MER_UPDATE_BATCH_SIZE 128
 #endif
 #ifndef V4MER_WINDOWS_PER_JOB
 #define V4MER_WINDOWS_PER_JOB (256 * 1024)
@@ -46,7 +51,6 @@ struct InputJob {
 static constexpr size_t SHARD_COUNT = V4MER_SHARD_COUNT;
 static constexpr size_t MAX_SHARD_COUNT = 256;
 static constexpr size_t UPDATE_BATCH_SIZE = V4MER_UPDATE_BATCH_SIZE;
-static constexpr size_t MAX_PENDING_UPDATES = UPDATE_BATCH_SIZE * 4;
 static constexpr size_t WINDOWS_PER_JOB = V4MER_WINDOWS_PER_JOB;
 static constexpr size_t OUTPUT_BLOCK_SIZE = 1024 * 1024;
 static constexpr size_t MAX_OUTPUT_FORMATTERS = 4;
@@ -276,38 +280,55 @@ private:
         chunker.finish();
     }
 
+    // Save up to k-1 valid trailing bases. Counting bytes instead can lose
+    // windows across long comments, whitespace or successive short chunks.
+    static std::string fasta_overlap(std::string_view data, size_t k) {
+        std::string bases;
+        bases.reserve(k);
+        while (!data.empty() && bases.size() < k - 1) {
+            // Each chunk and any carried prefix ends at a line boundary.
+            data.remove_suffix(1);
+            const size_t newline = data.rfind('\n');
+            const size_t start = newline == std::string_view::npos ? 0 : newline + 1;
+            auto line = data.substr(start);
+            data = data.substr(0, start);
+            const size_t first = line.find_first_not_of(" \r\t");
+            if (first == std::string_view::npos || line[first] == ';') continue;
+            if (line[first] == '>') break;
+            for (auto it = line.rbegin(); it != line.rend() && bases.size() < k - 1; ++it) {
+                if (*it == '\r' || *it == ' ' || *it == '\t') continue;
+                if (BASE_ENCODING[static_cast<unsigned char>(*it)] < 0) {
+                    data = {};
+                    break;
+                }
+                bases.push_back(*it);
+            }
+        }
+        std::reverse(bases.begin(), bases.end());
+        if (!bases.empty()) bases.push_back('\n');
+        return bases;
+    }
+
     void produce_plain_fasta(size_t k, JobQueue& queue) {
         std::ifstream input(filename_);
         if (!input) throw std::runtime_error("Cannot open file: " + filename_);
-        const size_t overlap_limit = k - 1 + 1024;
-        std::string pending;
-        std::string overlap;
-        pending.reserve(WINDOWS_PER_JOB + overlap_limit);
+        InputJob job;
+        job.raw_fasta = true;
+        job.bytes.reserve(WINDOWS_PER_JOB + k);
         std::string line;
         while (std::getline(input, line)) {
-            pending.append(line);
-            pending.push_back(10);
-            if (pending.size() < WINDOWS_PER_JOB) continue;
-            InputJob job;
-            job.bytes = overlap + pending;
-            job.emit_from = overlap.size();
-            job.raw_fasta = true;
+            job.bytes.append(line);
+            job.bytes.push_back('\n');
+            if (job.bytes.size() - job.emit_from < WINDOWS_PER_JOB) continue;
+            std::string overlap = fasta_overlap(job.bytes, k);
             if (!queue.push(std::move(job))) throw ProcessingCancelled();
-            size_t keep_start = pending.size() > overlap_limit
-                                    ? pending.size() - overlap_limit
-                                    : 0;
-            while (keep_start > 0 && pending[keep_start - 1] != 10) --keep_start;
-            overlap.assign(pending, keep_start, std::string::npos);
-            pending.clear();
+            job = InputJob{std::move(overlap), 0, true};
+            job.emit_from = job.bytes.size();
+            job.bytes.reserve(WINDOWS_PER_JOB + k);
         }
         if (input.bad()) throw std::runtime_error("Error reading file: " + filename_);
-        if (!pending.empty()) {
-            InputJob job;
-            job.bytes = overlap + pending;
-            job.emit_from = overlap.size();
-            job.raw_fasta = true;
-            if (!queue.push(std::move(job))) throw ProcessingCancelled();
-        }
+        if (job.bytes.size() > job.emit_from && !queue.push(std::move(job)))
+            throw ProcessingCancelled();
     }
 
     void produce_fastq(BufferedReader& reader, SequenceChunker& chunker) {
@@ -406,7 +427,26 @@ public:
     }
 };
 
-template<size_t WORDS>
+// Output keys put their first letter in the most significant pair of bits.
+// A normal array comparison then gives DNA lexicographic order.
+inline uint64_t reverse_base_pairs(uint64_t word) {
+    word = __builtin_bswap64(word);
+    word = ((word & 0x0f0f0f0f0f0f0f0fULL) << 4) |
+           ((word >> 4) & 0x0f0f0f0f0f0f0f0fULL);
+    return ((word & 0x3333333333333333ULL) << 2) |
+           ((word >> 2) & 0x3333333333333333ULL);
+}
+
+static constexpr auto LETTERS = [] {
+    std::array<std::array<char, 4>, 256> result{};
+    for (size_t byte = 0; byte < result.size(); ++byte) {
+        for (size_t i = 0; i < 4; ++i)
+            result[byte][i] = BASE_DECODING[(byte >> (6 - 2 * i)) & 3];
+    }
+    return result;
+}();
+
+template<size_t WORDS, bool FULL>
 class ShardedV4Table {
 public:
     struct PendingUpdate {
@@ -416,20 +456,20 @@ public:
         size_t hash = 0;
     };
 
-    struct __attribute__((packed)) OutputRecord {
+    struct OutputRecord {
         // kmer is already in the rendered lexicographic orientation.
         std::array<uint64_t, WORDS> kmer{};
-        uint64_t count = 0;
+        std::array<uint64_t, FULL ? 4 : 1> counts{};
     };
 
     struct WorkerBuffers {
         std::vector<std::vector<PendingUpdate>> updates;
         explicit WorkerBuffers(size_t shard_count) : updates(shard_count) {}
-        size_t pending_count = 0;
     };
 
 private:
-    using Table = CompactHashTable<WORDS>;
+    using Table = CompactHashTable<WORDS, FULL>;
+    using Key = typename Table::Key;
 
     struct alignas(64) Shard {
         std::mutex mutex;
@@ -439,6 +479,7 @@ private:
     std::array<Shard, MAX_SHARD_COUNT> shards_;
     size_t shard_count_;
     unsigned shard_bits_;
+    Mode mode_;
     std::atomic<uint64_t>* mutex_wait_ns_ = nullptr;
 
     static constexpr unsigned compute_shard_bits(size_t count) {
@@ -461,19 +502,23 @@ private:
         return true;
     }
 
-    static std::array<uint64_t, WORDS> make_output_kmer(
-        const uint64_t* canonical, size_t k, OutputTransform transform) {
-        std::array<uint64_t, WORDS> rendered{};
-        for (size_t position = 0; position < k; ++position) {
-            const size_t source =
-                transform == OutputTransform::REVERSE ? k - 1 - position : position;
-            uint8_t base = encoded_base(canonical, source);
-            if (transform == OutputTransform::COMPLEMENT) base ^= 3;
-            const size_t word = position >> 5;
-            const size_t offset = (position & 31) << 1;
-            rendered[word] |= static_cast<uint64_t>(base) << offset;
+    static Key forward_key(const Key& key) {
+        Key out;
+        for (size_t i = 0; i < WORDS; ++i) out[i] = reverse_base_pairs(key[i]);
+        return out;
+    }
+
+    static Key reversed_key(const Key& key, size_t k) {
+        // In the rolling representation the last base is already highest.
+        // Reverse the word order and remove the padding before that base.
+        const unsigned pad = static_cast<unsigned>(WORDS * 64 - 2 * k);
+        Key out;
+        for (size_t i = 0; i < WORDS; ++i) {
+            out[i] = key[WORDS - 1 - i] << pad;
+            if (pad != 0 && i + 1 < WORDS)
+                out[i] |= key[WORDS - 2 - i] >> (64 - pad);
         }
-        return rendered;
+        return out;
     }
 
     template<bool BULK>
@@ -486,7 +531,13 @@ private:
         if (mutex_wait_ns_ != nullptr) {
             mutex_wait_ns_->fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - wait_start).count()), std::memory_order_relaxed);
         }
-        for (const PendingUpdate& update : updates) {
+        // Overlap the next cache misses with the current probes. Growth
+        // may invalidate prefetched lines, so only retain hashes, not slots.
+        constexpr size_t lookahead = 12;
+        for (size_t i = 0; i < updates.size(); ++i) {
+            if (i + lookahead < updates.size())
+                shard.table->prefetch(updates[i + lookahead].hash);
+            const PendingUpdate& update = updates[i];
             if constexpr (!BULK) {
                 shard.table->insert_or_add_hashed(update.kmer.data(),
                                                   update.transform, 1,
@@ -497,75 +548,97 @@ private:
                                                   update.count, update.hash);
             }
         }
-        buffers.pending_count -= updates.size();
         updates.clear();
     }
 
-    static void append_output_line(std::string& block,
-                                   const uint64_t* kmer_data, size_t k,
-                                   OutputTransform transform, uint64_t count) {
-        for (size_t i = 0; i < k; ++i) {
-            const size_t source = transform == OutputTransform::REVERSE ? k - 1 - i : i;
-            uint8_t base = encoded_base(kmer_data, source);
-            if (transform == OutputTransform::COMPLEMENT) base ^= 3;
-            block.push_back(BASE_DECODING[base]);
-        }
-        block.push_back(9);
-        char count_buffer[32];
-        const auto conversion = std::to_chars(count_buffer, count_buffer + sizeof(count_buffer), count);
-        if (conversion.ec != std::errc()) throw std::runtime_error("Cannot format k-mer count");
-        block.append(count_buffer, conversion.ptr);
-        block.push_back(10);
+    static void append_count(std::string& block, uint64_t count, bool negative = false) {
+        block.push_back('\t');
+        if (negative) block.push_back('-');
+        char digits[20];  // UINT64_MAX has 20 decimal digits
+        const auto end = std::to_chars(digits, digits + sizeof(digits), count);
+        block.append(digits, end.ptr);
     }
 
-    void format_shard(size_t index, size_t k,
-                      std::vector<std::vector<std::string>>& output_blocks,
-                      std::mutex& output_mutex,
-                      std::atomic<size_t>& output_lines) const {
-        const Table& table = *shards_[index].table;
-        std::vector<std::string> lines;
-        lines.reserve(table.size() * 2);
-        size_t local_lines = 0;
-        for (const auto& entry : table) {
-            CompactKmer<WORDS> canonical;
-            for (size_t word = 0; word < WORDS; ++word) canonical.data()[word] = entry.kmer[word];
-            const uint64_t count_I = table.get_count(entry, TRANSFORM_I);
-            const uint64_t count_R = table.get_count(entry, TRANSFORM_R);
-            const uint64_t count_C = table.get_count(entry, TRANSFORM_C);
-            const uint64_t count_RC = table.get_count(entry, TRANSFORM_RC);
-            const uint64_t count_pair1 = count_I + count_RC;
-            const uint64_t count_pair2 = count_R + count_C;
-            if (count_pair1 > 0) {
-                std::string line;
-                append_output_line(line, canonical.data(), k, OutputTransform::IDENTITY, count_pair1);
-                lines.push_back(std::move(line));
-                ++local_lines;
-            }
-            if (count_pair2 > 0) {
-                const OutputTransform pair_transform = reverse_is_canonical_pair_member(canonical.data(), k) ? OutputTransform::REVERSE : OutputTransform::COMPLEMENT;
-                std::string line;
-                append_output_line(line, canonical.data(), k, pair_transform, count_pair2);
-                lines.push_back(std::move(line));
-                ++local_lines;
+    // The three nontrivial characters have signs (-,+), (+,-), (-,-)
+    // on the generators R,C. A character that changes sign on a stabilizer
+    // cancels. Differences use unsigned magnitudes to keep the full range.
+    static void append_spectrum(std::string& block, const typename Table::Counts& n,
+                                bool fixed_r, bool fixed_rc) {
+        uint64_t total = 0;
+        for (uint64_t count : n) {
+            if (count > UINT64_MAX - total)
+                throw std::overflow_error("Orbit total exceeds uint64_t");
+            total += count;
+        }
+        append_count(block, total);
+        const auto contrast = [&](uint64_t plus) {
+            const uint64_t minus = total - plus;
+            if (plus < minus) append_count(block, minus - plus, true);
+            else append_count(block, plus - minus);
+        };
+        if (fixed_r || fixed_rc) {
+            append_count(block, 0);
+            if (fixed_r) contrast(n[TRANSFORM_I]);
+            else append_count(block, 0);
+            if (fixed_rc) contrast(n[TRANSFORM_I]);
+            else append_count(block, 0);
+        } else {
+            contrast(n[TRANSFORM_I] + n[TRANSFORM_C]);
+            contrast(n[TRANSFORM_I] + n[TRANSFORM_R]);
+            contrast(n[TRANSFORM_I] + n[TRANSFORM_RC]);
+        }
+    }
+
+    void append_output_line(std::string& block, const OutputRecord& record,
+                            size_t k) const {
+        // Each word decodes to 32 bases. Discard padding in the last
+        // word and append the common single-digit canonical row in one go.
+        char letters[WORDS * 32 + 3];
+        for (size_t i = 0; i < WORDS; ++i) {
+            const uint64_t word = record.kmer[i];
+            for (size_t j = 0; j < 8; ++j) {
+                const auto byte = static_cast<uint8_t>(word >> (56 - j * 8));
+                std::memcpy(letters + i * 32 + j * 4, LETTERS[byte].data(), 4);
             }
         }
-        std::sort(lines.begin(), lines.end());
-        std::string block;
-        block.reserve(OUTPUT_BLOCK_SIZE + 256);
-        for (std::string& line : lines) {
-            if (block.size() + line.size() > OUTPUT_BLOCK_SIZE && !block.empty()) {
-                std::lock_guard<std::mutex> lock(output_mutex);
-                output_blocks[index].push_back(std::move(block));
-                block.clear();
-                block.reserve(OUTPUT_BLOCK_SIZE + 256);
+        const auto& n = record.counts;
+        if constexpr (!FULL) {
+            if (n[0] < 10) {
+                letters[k] = '\t';
+                letters[k + 1] = static_cast<char>('0' + n[0]);
+                letters[k + 2] = '\n';
+                block.append(letters, k + 3);
+                return;
             }
-            block.append(std::move(line));
+            block.append(letters, k);
+            append_count(block, n[0]);
+        } else {
+            block.append(letters, k);
+            // Math Table, Definition 3.13. For a two-member orbit the
+            // only populated columns are g and Cg. The tie convention
+            // puts the Cg observations in RC when Rg == g, else in C.
+            bool fixed_r = true, fixed_rc = (k % 2 == 0);
+            for (size_t i = 0; i < k / 2 && (fixed_r || fixed_rc); ++i) {
+                const int a = BASE_ENCODING[static_cast<unsigned char>(letters[i])];
+                const int b = BASE_ENCODING[static_cast<unsigned char>(letters[k-1-i])];
+                fixed_r &= a == b;
+                fixed_rc &= a + b == 3;
+            }
+            if (mode_ == Mode::Spectrum) {
+                append_spectrum(block, n, fixed_r, fixed_rc);
+            } else if (fixed_r || fixed_rc) {
+                append_count(block, n[TRANSFORM_I]);
+                block.append("\t-");
+                append_count(block, n[fixed_r ? TRANSFORM_RC : TRANSFORM_C]);
+                block.append("\t-");
+            } else {
+                append_count(block, n[TRANSFORM_I]);
+                append_count(block, n[TRANSFORM_RC]);
+                append_count(block, n[TRANSFORM_C]);
+                append_count(block, n[TRANSFORM_R]);
+            }
         }
-        if (!block.empty()) {
-            std::lock_guard<std::mutex> lock(output_mutex);
-            output_blocks[index].push_back(std::move(block));
-        }
-        output_lines.fetch_add(local_lines, std::memory_order_relaxed);
+        block.push_back('\n');
     }
 
     template<typename EmitBlock>
@@ -576,51 +649,26 @@ private:
         const auto format_start = std::chrono::steady_clock::now();
         const Table& table = *shards_[index].table;
         std::vector<OutputRecord> records;
-        records.reserve(table.size() * 2);
+        records.reserve(table.size() * (FULL ? 1 : 2));
         for (const auto& entry : table) {
-            OutputRecord first;
-            for (size_t word = 0; word < WORDS; ++word) {
-                first.kmer[word] = entry.kmer[word];
+            const Key key = entry.key();
+            const auto n = table.counts(entry);
+            if constexpr (FULL) {
+                records.push_back({forward_key(key), n});
+            } else {
+                // g <= RCg implies Cg >= Rg because C reverses order.
+                // The two RC representatives are therefore g and Rg.
+                if (n[0]) records.push_back({forward_key(key), {n[0]}});
+                if (n[1]) records.push_back({reversed_key(key, k), {n[1]}});
             }
-            first.count = table.get_count(entry, TRANSFORM_I) +
-                          table.get_count(entry, TRANSFORM_RC);
-            if (first.count > 0) records.push_back(first);
-
-            const OutputTransform pair_transform =
-                reverse_is_canonical_pair_member(first.kmer.data(), k)
-                    ? OutputTransform::REVERSE
-                    : OutputTransform::COMPLEMENT;
-            OutputRecord second;
-            second.kmer = make_output_kmer(first.kmer.data(), k, pair_transform);
-            second.count = table.get_count(entry, TRANSFORM_R) +
-                           table.get_count(entry, TRANSFORM_C);
-            if (second.count > 0) records.push_back(second);
         }
-
-        std::sort(records.begin(), records.end(),
-                  [](const OutputRecord& left, const OutputRecord& right) {
-            for (size_t word = 0; word < WORDS; ++word) {
-                const uint64_t differing_bits =
-                    left.kmer[word] ^ right.kmer[word];
-                if (differing_bits != 0) {
-                    const unsigned bit =
-                        static_cast<unsigned>(__builtin_ctzll(differing_bits)) & ~1U;
-                    const uint8_t lhs =
-                        static_cast<uint8_t>((left.kmer[word] >> bit) & 3);
-                    const uint8_t rhs =
-                        static_cast<uint8_t>((right.kmer[word] >> bit) & 3);
-                    return lhs < rhs;
-                }
-            }
-            return left.count < right.count;
-        });
+        sort_output_records(records);
 
         std::string block;
         block.reserve(OUTPUT_BLOCK_SIZE + 256);
         size_t block_lines = 0;
         for (const OutputRecord& record : records) {
-            append_output_line(block, record.kmer.data(), k,
-                               OutputTransform::IDENTITY, record.count);
+            append_output_line(block, record, k);
             ++block_lines;
             ++output_lines;
             if (block.size() >= OUTPUT_BLOCK_SIZE) {
@@ -636,10 +684,10 @@ private:
     }
 public:
     explicit ShardedV4Table(size_t expected_entries, const MemoryPlan& plan,
-                            std::atomic<uint64_t>* mutex_wait_ns)
+                            Mode mode, std::atomic<uint64_t>* mutex_wait_ns)
         : shard_count_(plan.shard_count),
           shard_bits_(compute_shard_bits(plan.shard_count)),
-          mutex_wait_ns_(mutex_wait_ns) {
+          mode_(mode), mutex_wait_ns_(mutex_wait_ns) {
         if (shard_count_ < 2 || shard_count_ > MAX_SHARD_COUNT ||
             (shard_count_ & (shard_count_ - 1)) != 0) {
             throw std::invalid_argument("Shard count must be a power of two");
@@ -660,7 +708,7 @@ public:
         const size_t index = shard_index(hash);
         std::vector<PendingUpdate>& updates = buffers.updates[index];
         if (updates.capacity() == 0) {
-            updates.reserve(std::min<size_t>(UPDATE_BATCH_SIZE, 128));
+            updates.reserve(UPDATE_BATCH_SIZE);
         }
 
         // Repetitive sequence usually produces a contiguous run of the same
@@ -673,7 +721,7 @@ public:
                 for (auto update = updates.rbegin(); update != updates.rend();
                      ++update) {
                     if (!keys_equal(update->kmer.data(), kmer_data)) break;
-                    if (update->transform == transform) {
+                    if (Table::channel(update->transform) == Table::channel(transform)) {
                         if (update->count ==
                             std::numeric_limits<uint32_t>::max()) {
                             // Preserve an unbounded final count without
@@ -695,17 +743,7 @@ public:
         }
         update.transform = transform;
         update.hash = hash;
-        if (buffers.pending_count >= MAX_PENDING_UPDATES) {
-            size_t largest = 0;
-            for (size_t candidate = 1; candidate < buffers.updates.size(); ++candidate) {
-                if (buffers.updates[candidate].size() > buffers.updates[largest].size()) {
-                    largest = candidate;
-                }
-            }
-            flush<COALESCE_REPEATS>(largest, buffers);
-        }
         updates.push_back(update);
-        ++buffers.pending_count;
         if (updates.size() >= UPDATE_BATCH_SIZE) {
             flush<COALESCE_REPEATS>(index, buffers);
         }
@@ -807,104 +845,67 @@ public:
             }
         };
 
-        formatters.reserve(formatter_count);
-        for (size_t i = 0; i < formatter_count; ++i) {
-            formatters.emplace_back(formatter);
-        }
-
         RawOutputFile output(output_file);
         size_t total_lines = 0;
-        for (size_t index = 0; index < shard_count_; ++index) {
-            size_t block_index = 0;
-            bool last = false;
-            while (!last) {
-                OutputBlock block;
-                {
-                    std::unique_lock<std::mutex> lock(output_mutex);
-                    output_cv.wait(lock, [&] {
-                        return formatting_error ||
-                               pending_blocks.find(BlockKey{index, block_index}) !=
-                                   pending_blocks.end();
-                    });
-                    if (formatting_error) break;
-                    auto found = pending_blocks.find(BlockKey{index, block_index});
-                    block = std::move(found->second);
-                    pending_blocks.erase(found);
-                    --queued_blocks;
-                }
-                output_cv.notify_all();
-
-                total_lines += block.lines;
-                const auto write_start = std::chrono::steady_clock::now();
-                output.write(block.data);
-                writing_seconds += std::chrono::duration<double>(
-                    std::chrono::steady_clock::now() - write_start).count();
-                last = block.last;
-                ++block_index;
-                if (last) {
-                    std::lock_guard<std::mutex> lock(output_mutex);
-                    next_output_shard = index + 1;
-                    output_cv.notify_all();
-                }
+        try {
+            formatters.reserve(formatter_count);
+            for (size_t i = 0; i < formatter_count; ++i) {
+                formatters.emplace_back(formatter);
             }
-            if (formatting_error) break;
-        }
 
+            for (size_t index = 0; index < shard_count_; ++index) {
+                size_t block_index = 0;
+                bool last = false;
+                while (!last) {
+                    OutputBlock block;
+                    {
+                        std::unique_lock<std::mutex> lock(output_mutex);
+                        output_cv.wait(lock, [&] {
+                            return formatting_error ||
+                                   pending_blocks.find(BlockKey{index, block_index}) !=
+                                       pending_blocks.end();
+                        });
+                        if (formatting_error) break;
+                        auto found = pending_blocks.find(BlockKey{index, block_index});
+                        block = std::move(found->second);
+                        pending_blocks.erase(found);
+                        --queued_blocks;
+                    }
+                    output_cv.notify_all();
+
+                    total_lines += block.lines;
+                    const auto write_start = std::chrono::steady_clock::now();
+                    output.write(block.data);
+                    writing_seconds += std::chrono::duration<double>(
+                        std::chrono::steady_clock::now() - write_start).count();
+                    last = block.last;
+                    ++block_index;
+                    if (last) {
+                        std::lock_guard<std::mutex> lock(output_mutex);
+                        next_output_shard = index + 1;
+                        output_cv.notify_all();
+                    }
+                }
+                std::lock_guard<std::mutex> lock(output_mutex);
+                if (formatting_error) break;
+            }
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(output_mutex);
+            if (!formatting_error) formatting_error = std::current_exception();
+            output_cv.notify_all();
+        }
         for (std::thread& thread : formatters) thread.join();
-        output.close();
         if (formatting_error) std::rethrow_exception(formatting_error);
+        output.close();
         for (double seconds : shard_formatting) formatting_seconds += seconds;
         return total_lines;
     }
-#if 0
-            const auto write_start = std::chrono::steady_clock::now();
-        const size_t formatter_count =
-            std::min({thread_count, shard_count_, MAX_OUTPUT_FORMATTERS});
-        std::vector<std::vector<std::string>> output_blocks(shard_count_);
-        std::mutex output_mutex;
-        std::atomic<size_t> next_shard{0};
-        std::atomic<size_t> output_lines{0};
-        std::mutex error_mutex;
-        std::exception_ptr formatter_error;
-
-        auto formatter = [&] {
-            try {
-                while (true) {
-                    const size_t index =
-                        next_shard.fetch_add(1, std::memory_order_relaxed);
-                    if (index >= shard_count_) break;
-                    format_shard(index, k, output_blocks, output_mutex,
-                                 output_lines);
-                }
-            } catch (...) {
-                std::lock_guard<std::mutex> lock(error_mutex);
-                if (!formatter_error) formatter_error = std::current_exception();
-            }
-        };
-
-        std::vector<std::thread> formatters;
-        formatters.reserve(formatter_count);
-        for (size_t i = 0; i < formatter_count; ++i) {
-            formatters.emplace_back(formatter);
-        }
-        for (std::thread& thread : formatters) thread.join();
-        if (formatter_error) std::rethrow_exception(formatter_error);
-
-        RawOutputFile output(output_file);
-        for (size_t index = 0; index < shard_count_; ++index) {
-            for (const std::string& block : output_blocks[index]) {
-                output.write(block);
-            }
-        }
-        output.close();
-        return output_lines.load(std::memory_order_relaxed);
-#endif
 };
 
-template<size_t WORDS, bool COALESCE_REPEATS>
+template<size_t WORDS, bool COALESCE_REPEATS, bool FULL>
 void process_job(const std::string& job, CompactRollingWindow<WORDS>& window,
-                 ShardedV4Table<WORDS>& table,
-                 typename ShardedV4Table<WORDS>::WorkerBuffers& buffers) {
+                 ShardedV4Table<WORDS, FULL>& table,
+                 typename ShardedV4Table<WORDS, FULL>::WorkerBuffers& buffers) {
     window.reset();
     for (unsigned char encoded : job) {
         if (window.add_base(encoded)) {
@@ -915,11 +916,11 @@ void process_job(const std::string& job, CompactRollingWindow<WORDS>& window,
     }
 }
 
-template<size_t WORDS, bool COALESCE_REPEATS>
+template<size_t WORDS, bool COALESCE_REPEATS, bool FULL>
 void process_raw_job(const InputJob& job,
                      CompactRollingWindow<WORDS>& window,
-                     ShardedV4Table<WORDS>& table,
-                     typename ShardedV4Table<WORDS>::WorkerBuffers& buffers) {
+                     ShardedV4Table<WORDS, FULL>& table,
+                     typename ShardedV4Table<WORDS, FULL>::WorkerBuffers& buffers) {
     window.reset();
     bool in_header = false;
     bool at_line_start = true;
@@ -978,9 +979,11 @@ size_t automatic_memory_budget() {
 
 MemoryPlan make_memory_plan(size_t expected_entries, size_t thread_count,
                             size_t entry_size, size_t pending_size,
-                            size_t output_record_size,
-                            size_t memory_budget_mb) {
+                            size_t output_record_size, size_t rows_per_orbit,
+                            size_t memory_budget_mb, bool all_orbits) {
     MemoryPlan plan;
+    if (expected_entries > (std::numeric_limits<size_t>::max() - 99) / 100)
+        throw std::length_error("Estimated k-mer table is too large");
     plan.shard_count = choose_shard_count(thread_count);
     plan.expected_entries = expected_entries;
     const size_t required = expected_entries == 0
@@ -989,6 +992,10 @@ MemoryPlan make_memory_plan(size_t expected_entries, size_t thread_count,
     plan.capacity_total = std::max<size_t>(required, plan.shard_count * 64);
     plan.capacity_per_shard = (plan.capacity_total + plan.shard_count - 1) /
                               plan.shard_count;
+    // The global orbit bound can be attained. Give shards headroom
+    // for random variation so half of them do not immediately double.
+    plan.capacity_per_shard += static_cast<size_t>(
+        4 * std::sqrt(static_cast<double>(plan.capacity_per_shard)));
     plan.capacity_total = plan.capacity_per_shard * plan.shard_count;
     plan.table_bytes = plan.capacity_total * entry_size;
     plan.overflow_bytes = std::max<size_t>(sizeof(uint64_t) * 8,
@@ -996,11 +1003,11 @@ MemoryPlan make_memory_plan(size_t expected_entries, size_t thread_count,
     const size_t queue_capacity = std::max<size_t>(thread_count * 4, 8);
     plan.input_buffer_bytes = queue_capacity * WINDOWS_PER_JOB;
     plan.update_buffer_bytes = thread_count * plan.shard_count *
-                               MAX_PENDING_UPDATES * pending_size;
+                               UPDATE_BATCH_SIZE * pending_size;
     const size_t formatter_count =
         std::min({thread_count, plan.shard_count, MAX_OUTPUT_FORMATTERS});
     const size_t records_per_shard =
-        ((expected_entries + plan.shard_count - 1) / plan.shard_count) * 2;
+        ((expected_entries + plan.shard_count - 1) / plan.shard_count) * rows_per_orbit;
     plan.output_buffer_bytes =
         formatter_count * records_per_shard * output_record_size +
         OUTPUT_QUEUE_BLOCKS * OUTPUT_BLOCK_SIZE;
@@ -1010,13 +1017,29 @@ MemoryPlan make_memory_plan(size_t expected_entries, size_t thread_count,
     plan.budget_bytes = memory_budget_mb == 0
                             ? automatic_memory_budget()
                             : memory_budget_mb * 1024ULL * 1024ULL;
+    // When every orbit can occur, nearly every later access is a lookup.
+    // Spend some of the space saved by the orbit bound on shorter probes
+    // if the memory budget permits. Keep the growth threshold unchanged.
+    if (all_orbits) {
+        const size_t target = (expected_entries * 3 / 2) / plan.shard_count;
+        if (target > plan.capacity_per_shard) {
+            const size_t extra = (target - plan.capacity_per_shard)
+                                 * plan.shard_count * entry_size;
+            if (plan.estimated_bytes + extra <= plan.budget_bytes) {
+                plan.capacity_per_shard = target;
+                plan.capacity_total = target * plan.shard_count;
+                plan.table_bytes += extra;
+                plan.estimated_bytes += extra;
+            }
+        }
+    }
     return plan;
 }
 
-template<size_t WORDS>
+template<size_t WORDS, bool FULL>
 int run_parallel(const std::string& input_file, size_t k,
                  const std::string& output_file, size_t file_size,
-                 size_t thread_count, size_t memory_budget_mb) {
+                 size_t thread_count, size_t memory_budget_mb, Mode mode) {
     ParallelSequenceReader reader(input_file);
     const char* format = reader.format() == FileFormat::FASTA ? "FASTA" : "FASTQ";
     const char* compression =
@@ -1027,10 +1050,10 @@ int run_parallel(const std::string& input_file, size_t k,
     std::cerr << "Format: " << format << compression << '\n';
     std::cerr << "Workers: " << thread_count << '\n';
     const MemoryPlan plan = make_memory_plan(
-        estimated, thread_count, sizeof(typename CompactHashTable<WORDS>::Entry),
-        sizeof(typename ShardedV4Table<WORDS>::PendingUpdate),
-        sizeof(typename ShardedV4Table<WORDS>::OutputRecord),
-        memory_budget_mb);
+        estimated, thread_count, sizeof(typename CompactHashTable<WORDS, FULL>::Entry),
+        sizeof(typename ShardedV4Table<WORDS, FULL>::PendingUpdate),
+        sizeof(typename ShardedV4Table<WORDS, FULL>::OutputRecord), FULL ? 1 : 2,
+        memory_budget_mb, estimated == orbit_count(k));
     if (plan.estimated_bytes > plan.budget_bytes) {
         throw std::runtime_error(
             "Memory budget exceeded: estimated " +
@@ -1052,7 +1075,7 @@ int run_parallel(const std::string& input_file, size_t k,
     std::cerr << "Estimated unique k-mers: " << estimated << '\n';
 
     std::atomic<uint64_t> shard_mutex_wait_ns{0};
-    ShardedV4Table<WORDS> table(estimated, plan, &shard_mutex_wait_ns);
+    ShardedV4Table<WORDS, FULL> table(estimated, plan, mode, &shard_mutex_wait_ns);
     const size_t queue_capacity = std::max<size_t>(thread_count * 4, 8);
     JobQueue queue(queue_capacity);
     std::mutex error_mutex;
@@ -1062,7 +1085,7 @@ int run_parallel(const std::string& input_file, size_t k,
     auto worker = [&] {
         try {
             CompactRollingWindow<WORDS> window(k);
-            typename ShardedV4Table<WORDS>::WorkerBuffers buffers(shard_count);
+            typename ShardedV4Table<WORDS, FULL>::WorkerBuffers buffers(shard_count);
             bool have_buffer_mode = false;
             bool bulk_buffer_mode = false;
             InputJob job;
@@ -1110,10 +1133,9 @@ int run_parallel(const std::string& input_file, size_t k,
     const auto counting_start = std::chrono::steady_clock::now();
     std::vector<std::thread> workers;
     workers.reserve(thread_count);
-    for (size_t i = 0; i < thread_count; ++i) workers.emplace_back(worker);
-
     std::exception_ptr producer_error;
     try {
+        for (size_t i = 0; i < thread_count; ++i) workers.emplace_back(worker);
         reader.produce(k, queue);
         queue.close();
     } catch (const ProcessingCancelled&) {
@@ -1130,8 +1152,8 @@ int run_parallel(const std::string& input_file, size_t k,
     const auto counting_end = std::chrono::steady_clock::now();
     const double counting_seconds =
         std::chrono::duration<double>(counting_end - counting_start).count();
-    std::cerr << "Queue wait time: " << queue.wait_ns() / 1e9 << " s\n";
-    std::cerr << "Shard mutex wait time: " << shard_mutex_wait_ns.load() / 1e9 << " s\n";
+    std::cerr << "Queue wait time: " << static_cast<double>(queue.wait_ns()) / 1e9 << " s\n";
+    std::cerr << "Shard mutex wait time: " << static_cast<double>(shard_mutex_wait_ns.load()) / 1e9 << " s\n";
 
     std::cerr << "Found " << table.size() << " distinct V4 classes\n";
     std::cerr << "Hash table capacity: " << table.capacity() << " entries\n";
@@ -1170,9 +1192,10 @@ bool parse_size(const char* text, size_t& value) {
 }
 
 void print_parallel_usage(const char* program) {
-    std::cerr << "v4mer 2026-07-16 - parallel Klein V4 k-mer counter\n\n";
+    std::cerr << "v4mer - parallel Klein V4 k-mer counter\n\n";
     std::cerr << "Usage: " << program
-              << " <input> <k> <output.txt> [-t|--threads N]\n";
+              << " <input> <k> <output.tsv> [-t|--threads N]\n"
+              << "       [--mode canonical|math-table|spectrum] [--memory-budget-mb N]\n";
 }
 
 }  // namespace parallel_v4mer
@@ -1194,8 +1217,20 @@ int main(int argc, char* argv[]) {
     if (hardware_threads == 0) hardware_threads = 1;
     size_t thread_count = std::min<size_t>(hardware_threads, 8);
     size_t memory_budget_mb = 0;
+    Mode mode = Mode::Canonical;
     for (int arg = 4; arg < argc; arg += 2) {
         const std::string option = argv[arg];
+        if (option == "--mode") {
+            const std::string_view name = argv[arg + 1];
+            if (name == "canonical") mode = Mode::Canonical;
+            else if (name == "math-table") mode = Mode::MathTable;
+            else if (name == "spectrum") mode = Mode::Spectrum;
+            else {
+                std::cerr << "Error: expected --mode canonical, math-table or spectrum\n";
+                return 1;
+            }
+            continue;
+        }
         size_t value = 0;
         if (arg + 1 >= argc || !parse_size(argv[arg + 1], value)) {
             std::cerr << "Error: option value must be an integer\n";
@@ -1208,6 +1243,10 @@ int main(int argc, char* argv[]) {
             }
             thread_count = value;
         } else if (option == "--memory-budget-mb") {
+            if (value > std::numeric_limits<size_t>::max() / (1024 * 1024)) {
+                std::cerr << "Error: memory budget is too large\n";
+                return 1;
+            }
             memory_budget_mb = value;
         } else {
             std::cerr << "Error: unknown option " << option << '\n';
@@ -1223,28 +1262,24 @@ int main(int argc, char* argv[]) {
         file_size = static_cast<size_t>(file_stat.st_size);
     }
 
-    std::cerr << "v4mer 2026-07-16 - parallel Klein V4 k-mer counter\n";
+    std::cerr << "v4mer - parallel Klein V4 k-mer counter\n";
     std::cerr << "===================================================\n";
     std::cerr << "Input: " << input_file << '\n';
     std::cerr << "K: " << k << '\n';
     std::cerr << "Output: " << output_file << '\n';
 
     try {
-        const size_t words = (2 * k + 63) / 64;
-        if (words == 1) {
-            return run_parallel<1>(input_file, k, output_file, file_size,
-                                   thread_count, memory_budget_mb);
-        }
-        if (words == 2) {
-            return run_parallel<2>(input_file, k, output_file, file_size,
-                                   thread_count, memory_budget_mb);
-        }
-        if (words == 3) {
-            return run_parallel<3>(input_file, k, output_file, file_size,
-                                   thread_count, memory_budget_mb);
-        }
-        return run_parallel<4>(input_file, k, output_file, file_size,
-                               thread_count, memory_budget_mb);
+        auto run = [&](auto width) {
+            constexpr size_t words = decltype(width)::value;
+            if (mode != Mode::Canonical) return run_parallel<words, true>(
+                input_file, k, output_file, file_size, thread_count, memory_budget_mb, mode);
+            return run_parallel<words, false>(
+                input_file, k, output_file, file_size, thread_count, memory_budget_mb, mode);
+        };
+        if (k <= 32) return run(std::integral_constant<size_t, 1>{});
+        if (k <= 64) return run(std::integral_constant<size_t, 2>{});
+        if (k <= 96) return run(std::integral_constant<size_t, 3>{});
+        return run(std::integral_constant<size_t, 4>{});
     } catch (const std::exception& error) {
         std::cerr << "Error: " << error.what() << '\n';
         return 1;
