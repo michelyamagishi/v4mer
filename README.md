@@ -4,7 +4,8 @@
 It reads plain or gzip-compressed FASTA and FASTQ files and supports
 **k from 1 to 127**.
 
-[Quick start](#quick-start) · [Output modes](#reading-the-three-outputs) ·
+[Build from source](#build-from-source) · [Quick start](#quick-start) ·
+[Output modes](#reading-the-three-outputs) ·
 [Benchmarks](#performance) · [Four-thread comparison](#complete-four-thread-comparison) ·
 [Worker scaling](#worker-scaling) · [Verification](#verification)
 
@@ -14,13 +15,58 @@ It reads plain or gzip-compressed FASTA and FASTQ files and supports
 | `math-table` | Separate counts for each distinct word in a V₄ symmetry class |
 | `spectrum` | The total and three signed contrasts for each class, from which you can recover the individual counts |
 
-## Quick start
+## Build from source
 
-On Linux, install a C++17 compiler, GNU Make and the zlib development
-package. Run these commands from the source directory.
+### 1. Install the build tools
+
+On Linux, use a C++17 compiler, GNU Make and the zlib development headers.
+On Ubuntu or Debian, install them with the following commands.
 
 ```bash
-make
+sudo apt-get update
+sudo apt-get install g++ make zlib1g-dev
+```
+
+Python and Jellyfish are optional. See [Verification](#verification) for
+the tests that use them.
+
+### 2. Compile both programs
+
+Open a terminal in the directory containing `Makefile`, `v4mer.cpp`,
+`v4mer_core.hpp` and `v4mer_jf.cpp`. If you extracted `v4mer-github.zip`,
+enter the extracted directory with `cd v4mer-github`.
+
+```bash
+make -j2
+```
+
+This creates `./v4mer` (the counter) and `./v4mer-jf` (the Jellyfish
+database converter) in the current directory. Run them directly from
+there. To build only the counter, use `make v4mer`.
+
+The default build uses `-O3 -march=native -flto` to optimize for the local
+CPU. To rebuild for other processors of the same architecture, omit the
+CPU-specific flags by overriding `CXXFLAGS`.
+
+```bash
+make clean
+make -j2 CXXFLAGS="-O3"
+```
+
+### Alternative build with g++
+
+If GNU Make is unavailable, compile directly from the same source directory.
+
+```bash
+g++ -std=c++17 -O3 -march=native -flto v4mer.cpp -o v4mer -lz -pthread
+g++ -std=c++17 -O3 -march=native -flto v4mer_jf.cpp -o v4mer-jf
+```
+
+## Quick start
+
+After compiling, run this example in the build directory to check the counter.
+
+```bash
 printf '>example\nAANTTNTTNATNTANTANACNACNCANGT\n' > example.fa
 ./v4mer example.fa 2 counts.tsv
 LC_ALL=C sort counts.tsv
